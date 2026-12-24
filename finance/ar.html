@@ -283,6 +283,9 @@ tr.row-link:hover td{background:var(--line-soft);}
       <button class="btn btn-sm" id="saveBtn" style="flex:1;background:rgba(255,255,255,.06);border-color:var(--sidebar-line);color:#fff;">💾 保存</button>
       <button class="btn btn-sm" id="exportBtn" style="flex:1;background:rgba(255,255,255,.06);border-color:var(--sidebar-line);color:#fff;">⭳ 导出</button>
     </div>
+    <div style="padding:0 20px 8px;">
+      <button class="btn btn-sm" id="importXlsBtn" style="display:none;width:100%;background:rgba(255,255,255,.06);border-color:var(--sidebar-line);color:#fff;" onclick="openArImport()">📊 导入 Excel/CSV</button>
+    </div>
     <div id="lastSaved" style="padding:0 20px 10px;font-size:10.5px;color:var(--sidebar-text-dim);"></div>
     <div class="cust-header">
       <span>客户</span>
@@ -311,8 +314,10 @@ tr.row-link:hover td{background:var(--line-soft);}
 
 <div class="toast" id="toast"></div>
 
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="../supabase.min.js"></script>
 <script src="../js/auth/auth.js"></script>
+<script src="../js/import-util.js"></script>
 <script>
 /* ============================================================
    数据层
@@ -2408,10 +2413,185 @@ document.getElementById('manageAgentsBtn').addEventListener('click', openAgentMa
 document.getElementById('saveBtn').addEventListener('click', manualSave);
 document.getElementById('exportBtn').addEventListener('click', openExportModal);
 
+/* ============================================================
+   EXCEL / CSV 批量导入（只追加，不覆盖）
+============================================================ */
+const AR_IMPORT_ALIASES = {
+  customer: ['customer name','client','客户','客户名称'],
+  type:     ['record type','类型','记录类型'],
+  date:     ['日期','invoice date','payment date'],
+  invno:    ['invoice no','invoice number','inv no','invoice','发票号码','发票号'],
+  amount:   ['金额','total'],
+  applies:  ['applies to','apply to','applies to invoice','linked invoice','linked invoices','关联发票'],
+  ref:      ['cn no','cn','reference','cn号'],
+  note:     ['notes','remark','remarks','备注'],
+  dedtype:  ['deduction type','扣款类型'],
+  retcode:  ['return code','退货代码'],
+  product:  ['product name','产品','产品名称'],
+  qty:      ['quantity','数量'],
+};
+const AR_TYPE_MAP = {invoice:'invoices',inv:'invoices','发票':'invoices',
+  payment:'payments',pay:'payments','收款':'payments',
+  deduction:'deductions',ded:'deductions','扣款':'deductions',
+  return:'returns',ret:'returns','退货':'returns'};
+const AR_TYPE_LABEL = {invoices:'Invoice',payments:'Payment',deductions:'Deduction',returns:'Return'};
+let _arImportPlan = null;
+
+function openArImport(){
+  _arImportPlan = null;
+  const body = `
+    <div style="font-size:12px;color:var(--muted);line-height:1.75;margin-bottom:12px;">
+      <b>追加导入，不会覆盖现有数据。</b>每一行是一笔记录，重复的行会自动跳过。<br>
+      <b>Type</b> 可填：Invoice / Payment / Deduction / Return。客户必须已在系统中建立（名称需一致）。<br>
+      Payment、Deduction、Return 可在 <b>Applies To</b> 填要冲销的发票号码（多张用逗号分隔），留空则不关联。<br>
+      Deduction 必填 <b>Deduction Type</b>；Return 可填 Return Code（SHCR / DCN / SHTY / CLM / KPM / OTHER）、Product、Qty。
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <button class="btn btn-sm" onclick="arDownloadTemplate()">⬇️ 下载模板</button>
+      <input type="file" id="arImportFile" accept=".xlsx,.xls,.csv" onchange="arImportFile(this.files[0])">
+    </div>
+    <div id="arImportSummary" style="margin-top:12px;font-size:12.5px;"></div>
+    <div id="arImportPreview"></div>`;
+  showModal('📊 批量导入客户账目', body,
+    `<button class="btn" onclick="closeModal()">取消</button><button class="btn btn-accent" id="arImportCommitBtn" onclick="arImportCommit()" disabled>确认导入</button>`);
+  document.getElementById('modalBox').style.maxWidth='900px';
+}
+
+function arDownloadTemplate(){
+  const sample = customers[0]?.name || '7-Eleven';
+  MVImport.downloadTemplate('AR_import_template.xlsx',
+    ['Customer','Type','Date','Invoice No','Amount','Applies To','Deduction Type','CN No','Note','Return Code','Product','Qty'],
+    [[sample,'Invoice','2026-09-14','INV-1001',5000,'','','','','','',''],
+     [sample,'Payment','2026-09-20','',5000,'INV-1001','','','Bank transfer','','',''],
+     [sample,'Deduction','2026-09-21','',120,'INV-1001','Prompt Rebate','CN-0123','','','',''],
+     [sample,'Return','2026-09-22','',80,'INV-1001','','','','SHTY','Curry Rice',10]],
+    [20,12,12,14,12,18,26,12,20,12,22,8]);
+}
+
+function _arRecKey(type, r, applyNos){
+  const num = n => (Math.round(Number(n||0)*100)/100).toFixed(2);
+  if(type==='invoices') return 'invoices|'+String(r.invNo||'').toUpperCase();
+  return [type, r.date, num(r.amount), String(r.ref||'').toUpperCase(), String(r.note||'').toUpperCase(),
+          String(r.typeName||r.code||'').toUpperCase(), applyNos.slice().sort().join(',')].join('|');
+}
+
+async function arImportFile(file){
+  if(!file) return;
+  const sumEl=document.getElementById('arImportSummary'), prevEl=document.getElementById('arImportPreview');
+  const btn=document.getElementById('arImportCommitBtn');
+  btn.disabled=true; prevEl.innerHTML=''; _arImportPlan=null;
+  let parsed;
+  try{ parsed=await MVImport.readRows(file, AR_IMPORT_ALIASES); }
+  catch(e){ sumEl.innerHTML='<span style="color:#dc2626">❌ '+MVImport.esc(e.message)+'</span>'; return; }
+  const miss=['customer','type','date','amount'].filter(k=>!parsed.foundKeys.includes(k));
+  if(miss.length){ sumEl.innerHTML='<span style="color:#dc2626">❌ 缺少必填栏位：'+miss.join(', ')+'。请使用模板。</span>'; return; }
+
+  await Promise.all(customers.map(c=>ensureCustomerData(c.id)));
+  const custByName = new Map(customers.map(c=>[c.name.trim().toLowerCase(), c]));
+  const invIdx = {};   // custId -> Map(INVNO -> invoiceId)
+  const seen = {};     // custId -> Set(recordKey)
+  customers.forEach(c=>{
+    const d=dataCache[c.id];
+    invIdx[c.id]=new Map(d.invoices.filter(i=>i.invNo).map(i=>[String(i.invNo).trim().toUpperCase(), i.id]));
+    const set=new Set();
+    d.invoices.forEach(i=>set.add(_arRecKey('invoices',i,[])));
+    ['payments','deductions','returns'].forEach(t=>d[t].forEach(r=>{
+      const nos=getRecordInvoiceIds(r).map(iid=>{const inv=getInvoiceById(c.id,iid);return inv?String(inv.invNo||'').toUpperCase():'';});
+      set.add(_arRecKey(t,r,nos));
+    }));
+    seen[c.id]=set;
+  });
+
+  const items = parsed.rows.map(r=>{
+    const cust = custByName.get(MVImport.str(r.customer).toLowerCase());
+    const typeKey = AR_TYPE_MAP[MVImport.str(r.type).toLowerCase()] || null;
+    const date = MVImport.parseDate(r.date);
+    const amount = MVImport.parseAmount(r.amount);
+    const it = {line:r._line, cells:[MVImport.str(r.customer), typeKey?AR_TYPE_LABEL[typeKey]:MVImport.str(r.type), MVImport.str(r.date), MVImport.str(r.invno)||MVImport.str(r.applies), isNaN(amount)?MVImport.str(r.amount):amount.toFixed(2)], status:'new', r, cust, typeKey, date, amount};
+    const errs=[];
+    if(!cust) errs.push('找不到客户「'+MVImport.str(r.customer)+'」，请先在系统建立');
+    if(!typeKey) errs.push('Type 无法识别');
+    if(!date) errs.push(date===null?'日期格式无法识别':'缺少日期');
+    if(isNaN(amount) || amount<=0) errs.push('金额必须大于 0');
+    if(typeKey==='invoices' && !MVImport.str(r.invno)) errs.push('Invoice 必须填 Invoice No');
+    if(typeKey==='deductions' && !MVImport.str(r.dedtype)) errs.push('Deduction 必须填 Deduction Type');
+    if(typeKey==='returns' && MVImport.str(r.retcode) && !RETURN_CODES.some(x=>x.code===MVImport.str(r.retcode).toUpperCase())) errs.push('Return Code 无效');
+    if(errs.length){ it.status='err'; it.msg=errs.join('；'); }
+    return it;
+  });
+
+  const newInvoicesByCust = {};  // custId -> [records]
+  // pass 1: invoices (so later rows in the same file can link to them)
+  items.forEach(it=>{
+    if(it.status!=='new' || it.typeKey!=='invoices') return;
+    const c=it.cust, r=it.r, invNo=MVImport.str(r.invno);
+    const rec={id:uid(), date:it.date, invNo, amount:Math.round(it.amount*100)/100, isSample:false, costItems:[]};
+    const k=_arRecKey('invoices',rec,[]);
+    if(seen[c.id].has(k)){ it.status='dup'; return; }
+    seen[c.id].add(k);
+    invIdx[c.id].set(invNo.toUpperCase(), rec.id);
+    it.rec=rec; it.collection='invoices';
+  });
+  // pass 2: payments / deductions / returns
+  items.forEach(it=>{
+    if(it.status!=='new' || it.typeKey==='invoices') return;
+    const c=it.cust, r=it.r;
+    const applyNos=MVImport.str(r.applies).split(/[,;，；]/).map(x=>x.trim().toUpperCase()).filter(Boolean);
+    const invoiceIds=[]; const unknown=[];
+    applyNos.forEach(n=>{ const id=invIdx[c.id].get(n); id?invoiceIds.push(id):unknown.push(n); });
+    if(unknown.length){ it.status='err'; it.msg='找不到关联发票：'+unknown.join(', '); return; }
+    const amount=Math.round(it.amount*100)/100;
+    let rec;
+    if(it.typeKey==='payments') rec={id:uid(), date:it.date, invoiceIds, note:MVImport.str(r.note), amount};
+    else if(it.typeKey==='deductions') rec={id:uid(), date:it.date, typeName:MVImport.str(r.dedtype), invoiceIds, ref:MVImport.str(r.ref), note:MVImport.str(r.note), amount};
+    else rec={id:uid(), date:it.date, code:(MVImport.str(r.retcode)||'OTHER').toUpperCase(), product:MVImport.str(r.product), qty:MVImport.str(r.qty)||null, invoiceIds, amount};
+    const k=_arRecKey(it.typeKey,rec,applyNos);
+    if(seen[c.id].has(k)){ it.status='dup'; return; }
+    seen[c.id].add(k);
+    it.rec=rec; it.collection=it.typeKey;
+  });
+
+  const ok=items.filter(i=>i.status==='new');
+  const nDup=items.filter(i=>i.status==='dup').length, nErr=items.filter(i=>i.status==='err').length;
+  const cnt=t=>ok.filter(i=>i.collection===t).length;
+  sumEl.innerHTML=`共 ${items.length} 行：<b style="color:#166534">${ok.length} 行将新增</b>`
+    +`（发票 ${cnt('invoices')} · 收款 ${cnt('payments')} · 扣款 ${cnt('deductions')} · 退货 ${cnt('returns')}），`
+    +`<b style="color:#92400e">${nDup} 行重复跳过</b>，<b style="color:#991b1b">${nErr} 行有错误</b>。`
+    +(nErr?'<br><span style="color:#991b1b">有错误的行不会导入；请修正后重新选择文件，或先导入其余行。</span>':'');
+  prevEl.innerHTML=MVImport.previewTable(['Customer','Type','Date','Invoice','Amount'],items);
+  _arImportPlan=ok;
+  btn.disabled=!ok.length;
+}
+
+async function arImportCommit(){
+  if(!_arImportPlan || !_arImportPlan.length) return;
+  const btn=document.getElementById('arImportCommitBtn'); btn.disabled=true; btn.textContent='保存中…';
+  const touched=new Set();
+  try{
+    _arImportPlan.forEach(it=>{
+      const d=dataCache[it.cust.id];
+      d[it.collection].push(it.rec);
+      if(it.collection==='deductions' && !d.types.includes(it.rec.typeName)) d.types.push(it.rec.typeName);
+      touched.add(it.cust.id);
+    });
+    for(const id of touched) await saveCustData(id);
+  }catch(e){
+    btn.disabled=false; btn.textContent='确认导入';
+    alert('保存失败：'+(e.message||e)+'\n部分客户可能已保存，请刷新页面核对后再重试（重复的行会被自动跳过）。');
+    return;
+  }
+  const n=_arImportPlan.length; _arImportPlan=null;
+  closeModal();
+  renderCustList();
+  if(currentView==='customer') renderCustomerPage(); else if(currentView==='dashboard') renderDashboard();
+  toast('✅ 已导入 '+n+' 条记录，涉及 '+touched.size+' 个客户');
+}
+
 (async function init(){
   const ctx = await MVAuth.init({ module:'finance', minRole:'viewer', base:'../', title:'AR 客户账目', moduleName:'财务 Finance' });
   MV_SUPA = ctx.client;
   MV_EMAIL = ctx.email;
+  if(ctx.role==='editor' || ctx.role==='admin') document.getElementById('importXlsBtn').style.display='';
   const tag = document.getElementById('mvUserTag');
   if(tag) tag.textContent = ctx.email.split('@')[0];
   try{

@@ -140,6 +140,7 @@ td{padding:6px 8px;vertical-align:middle}
       <div class="save-badge"><span class="dot" id="save-dot"></span><span id="save-txt">☁️ 云端同步</span></div>
       <button class="btn success no-print" onclick="manualSave()">💾 Save</button>
       <button class="btn no-print" onclick="exportData()">📤 导出 JSON</button>
+      <button class="btn no-print" onclick="openApImport()">📊 导入 Excel/CSV</button>
       <button class="btn no-print" onclick="document.getElementById('importModal').classList.add('open')">📥 导入</button>
       <button class="btn primary no-print" onclick="window.print()">🖨️ 打印</button>
     </div>
@@ -421,8 +422,31 @@ td{padding:6px 8px;vertical-align:middle}
   </div>
 </div>
 
+<!-- EXCEL/CSV IMPORT MODAL -->
+<div class="modal-bg" id="apImportModal" onclick="if(event.target===this)closeModal('apImportModal')">
+  <div class="modal" style="max-width:820px;width:96%">
+    <h3>📊 批量导入发票（Excel / CSV）</h3>
+    <div style="font-size:11.5px;color:#6b7280;line-height:1.7;margin-bottom:10px">
+      <b>追加导入，不会覆盖现有数据。</b>同一供应商 + 同一发票号码已存在的会自动跳过。<br>
+      必填栏位：Supplier、Invoice No、Invoice Date、Amount。选填：Term（账期天数）、Category、Voucher、Paid（Y/N）。
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button class="btn" onclick="apDownloadTemplate()">⬇️ 下载模板</button>
+      <input type="file" id="apImportFile" accept=".xlsx,.xls,.csv" onchange="apImportFile(this.files[0])">
+    </div>
+    <div id="apImportSummary" style="margin-top:12px;font-size:12px"></div>
+    <div id="apImportPreview"></div>
+    <div class="modal-btns">
+      <button class="btn" onclick="closeModal('apImportModal')">取消</button>
+      <button class="btn primary" id="apImportCommitBtn" onclick="apImportCommit()" disabled>确认导入</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="../supabase.min.js"></script>
 <script src="../js/auth/auth.js"></script>
+<script src="../js/import-util.js"></script>
 <script>
 /* ============================================================
  * 存储层：Supabase 表 ap_state（key / data jsonb）
@@ -1369,6 +1393,107 @@ async function importData(){
     document.getElementById('setup-banner').classList.remove('show');
     alert(ok?'✅ 导入成功，已写入云端！':'⚠️ 导入完成但云端保存失败，请点 Save 重试');
   }catch(e){alert('格式有误');}
+}
+
+// ---- EXCEL / CSV IMPORT (append only) ----
+const AP_IMPORT_ALIASES = {
+  supplier:  ['supplier name','vendor','creditor','供应商','供应商名称'],
+  inv_no:    ['invoice no','invoice number','inv no','invoice','inv','发票号码','发票号'],
+  inv_date:  ['invoice date','inv date','date','发票日期','日期'],
+  term:      ['terms','credit term','payment term','term days','账期','账期(天)'],
+  amount:    ['invoice amount','total','金额','总额'],
+  category:  ['type','类别','分类'],
+  voucher:   ['voucher no','pv','pv no','凭证','凭证号'],
+  paid:      ['status','已付','是否已付'],
+};
+let _apImportPlan = [];
+
+function openApImport(){
+  document.getElementById('apImportFile').value='';
+  document.getElementById('apImportSummary').innerHTML='';
+  document.getElementById('apImportPreview').innerHTML='';
+  document.getElementById('apImportCommitBtn').disabled=true;
+  _apImportPlan=[];
+  document.getElementById('apImportModal').classList.add('open');
+}
+
+function apDownloadTemplate(){
+  MVImport.downloadTemplate('AP_import_template.xlsx',
+    ['Supplier','Invoice No','Invoice Date','Term','Amount','Category','Voucher','Paid'],
+    [['ABC SUPPLIER SDN BHD','INV-0001','2026-09-14',30,1250.50,'RAW MAT','','N'],
+     ['XYZ PACKAGING','INV-0002','2026-09-10',0,380,'PACKAGING','P26/00501','Y']],
+    [26,16,14,8,12,18,14,8]);
+}
+
+async function apImportFile(file){
+  if(!file) return;
+  const sumEl=document.getElementById('apImportSummary'), prevEl=document.getElementById('apImportPreview');
+  const btn=document.getElementById('apImportCommitBtn');
+  btn.disabled=true; prevEl.innerHTML=''; _apImportPlan=[];
+  let parsed;
+  try{ parsed=await MVImport.readRows(file, AP_IMPORT_ALIASES); }
+  catch(e){ sumEl.innerHTML='<span style="color:#dc2626">❌ '+MVImport.esc(e.message)+'</span>'; return; }
+  const miss=['supplier','inv_no','inv_date','amount'].filter(k=>!parsed.foundKeys.includes(k));
+  if(miss.length){
+    sumEl.innerHTML='<span style="color:#dc2626">❌ 缺少必填栏位：'+miss.join(', ')+'。请使用模板。</span>'; return;
+  }
+  const keyOf=(sup,no)=>sup.toUpperCase()+'|'+no.toUpperCase();
+  const seen=new Set(allInvoices().map(i=>keyOf(String(i.supplier||'').trim(), String(i.inv_no||'').trim())));
+  const today=new Date().toISOString().slice(0,10);
+  const items=[];
+  parsed.rows.forEach((r,idx)=>{
+    const supplier=MVImport.str(r.supplier).toUpperCase();
+    const inv_no=MVImport.str(r.inv_no);
+    const amount=MVImport.parseAmount(r.amount);
+    const inv_date=MVImport.parseDate(r.inv_date);
+    const termRaw=r.term===''||r.term==null?0:Number(r.term);
+    const cells=[supplier,inv_no,MVImport.str(r.inv_date),isNaN(amount)?MVImport.str(r.amount):amount.toFixed(2)];
+    const base={line:r._line,cells};
+    const errs=[];
+    if(!supplier) errs.push('缺少供应商');
+    if(!inv_no) errs.push('缺少发票号码');
+    if(isNaN(amount)||amount===0) errs.push('金额无效');
+    if(!inv_date) errs.push(inv_date===null?'日期格式无法识别':'缺少发票日期');
+    if(isNaN(termRaw)||termRaw<0) errs.push('账期无效');
+    if(errs.length){ items.push({...base,status:'err',msg:errs.join('；')}); return; }
+    const k=keyOf(supplier,inv_no);
+    if(seen.has(k)){ items.push({...base,status:'dup'}); return; }
+    seen.add(k);
+    const term=Math.round(termRaw);
+    const d=new Date(inv_date+'T00:00:00Z'); d.setUTCDate(d.getUTCDate()+term);
+    const due_date=d.toISOString().slice(0,10);
+    const rec={_key:'imp_'+Date.now()+'_'+idx,_custom:true,sheet:'custom',created_date:today,
+      supplier,inv_no,category:MVImport.str(r.category),amount:Math.round(amount*100)/100,term,inv_date,due_date,
+      overdue_days:calcOverdueDays(due_date),voucher:MVImport.str(r.voucher),paid:MVImport.parseBool(r.paid)};
+    items.push({...base,status:'new',rec});
+  });
+  const nNew=items.filter(i=>i.status==='new').length, nDup=items.filter(i=>i.status==='dup').length, nErr=items.filter(i=>i.status==='err').length;
+  const newTotal=items.filter(i=>i.status==='new').reduce((s,i)=>s+i.rec.amount,0);
+  sumEl.innerHTML=`共 ${items.length} 行：<b style="color:#166534">${nNew} 行将新增（合计 ${fmt(r2(newTotal))}）</b>，`
+    +`<b style="color:#92400e">${nDup} 行重复跳过</b>，<b style="color:#991b1b">${nErr} 行有错误</b>。`
+    +(nErr?'<br><span style="color:#991b1b">有错误的行不会导入；请修正 Excel 后重新选择文件，或先导入其余行再手动补录。</span>':'');
+  prevEl.innerHTML=MVImport.previewTable(['Supplier','Invoice No','Date','Amount'],items);
+  _apImportPlan=items.filter(i=>i.status==='new').map(i=>i.rec);
+  btn.disabled=!_apImportPlan.length;
+}
+
+function apImportCommit(){
+  if(!_apImportPlan.length) return;
+  customInvs.push(..._apImportPlan);
+  let masterChanged=false;
+  _apImportPlan.forEach(r=>{
+    if(r.supplier && !masterSuppliers.some(x=>x.toUpperCase()===r.supplier)){ masterSuppliers.push(r.supplier); masterChanged=true; }
+    if(r.category && !masterCategories.some(x=>x.toUpperCase()===r.category.toUpperCase())){ masterCategories.push(r.category); masterChanged=true; }
+  });
+  if(masterChanged){ masterSuppliers.sort(); masterCategories.sort(); saveMaster(); }
+  saveData();
+  const n=_apImportPlan.length; _apImportPlan=[];
+  closeModal('apImportModal');
+  renderDashboard();
+  if(document.getElementById('page-all').classList.contains('active')) renderAllView();
+  if(document.getElementById('page-supplier').classList.contains('active')) renderSupplierView();
+  if(document.getElementById('page-list').classList.contains('active')) renderListPage();
+  alert('✅ 已导入 '+n+' 张发票，并自动同步到云端。');
 }
 
 // ---- INIT ----
